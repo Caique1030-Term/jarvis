@@ -1,0 +1,363 @@
+name: Criar app Jarvis
+on: [push, workflow_dispatch]
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.9' }
+      - name: Montar o projeto
+        run: |
+          mkdir -p app/src/main/java/com/exemplo/jarvis app/src/main/assets
+          cat > settings.gradle <<'FIM'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          FIM
+          cat > build.gradle <<'FIM'
+          plugins {
+            id 'com.android.application' version '8.7.3' apply false
+            id 'org.jetbrains.kotlin.android' version '2.0.21' apply false
+          }
+          FIM
+          cat > gradle.properties <<'FIM'
+          android.useAndroidX=true
+          FIM
+          cat > app/build.gradle <<'FIM'
+          plugins { id 'com.android.application'; id 'org.jetbrains.kotlin.android' }
+          android {
+            namespace 'com.exemplo.jarvis'
+            compileSdk 35
+            defaultConfig { applicationId 'com.exemplo.jarvis'; minSdk 27; targetSdk 35; versionCode 1; versionName '1' }
+            compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+            kotlinOptions { jvmTarget = '17' }
+          }
+          dependencies { implementation 'com.microsoft.onnxruntime:onnxruntime-android:1.20.0' }
+          FIM
+          cat > app/src/main/AndroidManifest.xml <<'FIM'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <queries>
+                  <intent><action android:name="android.intent.action.MAIN" />
+                      <category android:name="android.intent.category.LAUNCHER" /></intent>
+                  <intent><action android:name="android.speech.RecognitionService" /></intent>
+                  <intent><action android:name="android.intent.action.TTS_SERVICE" /></intent>
+              </queries>
+              <application android:label="Jarvis"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <activity android:name=".JarvisScreen" android:launchMode="singleInstance"
+                      android:excludeFromRecents="true" />
+                  <service android:name=".JarvisService" android:exported="false"
+                      android:foregroundServiceType="microphone" />
+              </application>
+          </manifest>
+          FIM
+          cat > app/src/main/java/com/exemplo/jarvis/MainActivity.kt <<'FIM'
+          package com.exemplo.jarvis
+          
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.os.Build
+          import android.os.Bundle
+          import android.widget.Button
+          import android.widget.LinearLayout
+          
+          class MainActivity : Activity() {
+              override fun onCreate(state: Bundle?) {
+                  super.onCreate(state)
+                  val box = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(48, 200, 48, 48)
+                  }
+                  box.addView(Button(this).apply { text = "Ativar Jarvis"; setOnClickListener { start() } })
+                  box.addView(Button(this).apply {
+                      text = "Desativar"
+                      setOnClickListener { stopService(Intent(context, JarvisService::class.java)) }
+                  })
+                  setContentView(box)
+              }
+          
+              private fun start() {
+                  if (!android.provider.Settings.canDrawOverlays(this)) {
+                      startActivity(Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                          android.net.Uri.parse("package:$packageName")))
+                      return
+                  }
+                  val needed = mutableListOf(Manifest.permission.RECORD_AUDIO)
+                  if (Build.VERSION.SDK_INT >= 33) needed.add(Manifest.permission.POST_NOTIFICATIONS)
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
+                      requestPermissions(needed.toTypedArray(), 1)
+                  else startForegroundService(Intent(this, JarvisService::class.java))
+              }
+          }
+          FIM
+          cat > app/src/main/java/com/exemplo/jarvis/JarvisService.kt <<'FIM'
+          package com.exemplo.jarvis
+          
+          import android.annotation.SuppressLint
+          import android.app.*
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.media.*
+          import android.os.*
+          import android.speech.*
+          import android.speech.tts.TextToSpeech
+          import android.speech.tts.UtteranceProgressListener
+          import java.util.Locale
+          import kotlin.concurrent.thread
+          
+          class JarvisService : Service() {
+              private val main = Handler(Looper.getMainLooper())
+              private lateinit var wake: WakeWord
+              private lateinit var tts: TextToSpeech
+              private var recognizer: SpeechRecognizer? = null
+              private var worker: Thread? = null
+              @Volatile private var running = false
+              private var started = false
+          
+              override fun onBind(intent: Intent?): IBinder? = null
+          
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (started) return START_NOT_STICKY
+                  started = true
+                  getSystemService(NotificationManager::class.java).createNotificationChannel(
+                      NotificationChannel("jarvis", "Jarvis", NotificationManager.IMPORTANCE_LOW))
+                  val note = Notification.Builder(this, "jarvis")
+                      .setContentTitle("Jarvis ativo")
+                      .setContentText("Diga \"Hey Jarvis\"")
+                      .setSmallIcon(android.R.drawable.ic_btn_speak_now).build()
+                  if (Build.VERSION.SDK_INT >= 30)
+                      startForeground(1, note, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+                  else startForeground(1, note)
+          
+                  wake = WakeWord(this)
+                  tts = TextToSpeech(this) {
+                      tts.language = Locale("pt", "BR")
+                      tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                          override fun onStart(id: String?) {}
+                          override fun onDone(id: String?) { main.post { if (id == "ola") listenForCommand() else close() } }
+                          @Deprecated("Deprecated in Java")
+                          override fun onError(id: String?) { main.post { listenForWake() } }
+                      })
+                      listenForWake()
+                  }
+                  return START_NOT_STICKY
+              }
+          
+              @SuppressLint("MissingPermission")
+              private fun listenForWake() {
+                  recognizer?.destroy(); recognizer = null
+                  running = true
+                  worker = thread {
+                      val rec = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, 16000,
+                          AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, 12800)
+                      val chunk = ShortArray(1280)
+                      var found = false
+                      try {
+                          wake.reset()
+                          rec.startRecording()
+                          while (running && !found) {
+                              if (rec.read(chunk, 0, chunk.size) == chunk.size)
+                                  found = wake.score(chunk) > 0.5f
+                          }
+                      } finally { rec.release() }
+                      if (found && running) main.post { greet() }
+                  }
+              }
+          
+              private fun greet() {
+                  JarvisScreen.show("Olá")
+                  startActivity(Intent(this, JarvisScreen::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                  tts.speak("Olá", TextToSpeech.QUEUE_FLUSH, null, "ola")
+              }
+          
+              private fun close() {
+                  main.postDelayed({ JarvisScreen.current?.finish() }, 1500)
+                  listenForWake()
+              }
+          
+              private fun listenForCommand() {
+                  ToneGenerator(AudioManager.STREAM_MUSIC, 80).apply {
+                      startTone(ToneGenerator.TONE_PROP_BEEP, 150)
+                      main.postDelayed({ release() }, 300)
+                  }
+                  recognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
+                      setRecognitionListener(object : RecognitionListener {
+                          override fun onResults(results: Bundle) {
+                              val text = results.getStringArrayList(
+                                  SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
+                              respond(text ?: "")
+                          }
+                          override fun onError(error: Int) { say("Não entendi") }
+                          override fun onReadyForSpeech(p: Bundle?) {}
+                          override fun onBeginningOfSpeech() {}
+                          override fun onRmsChanged(v: Float) {}
+                          override fun onBufferReceived(b: ByteArray?) {}
+                          override fun onEndOfSpeech() {}
+                          override fun onPartialResults(p: Bundle?) {}
+                          override fun onEvent(t: Int, p: Bundle?) {}
+                      })
+                      startListening(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                          .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                              RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                          .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "pt-BR"))
+                  }
+              }
+          
+              private fun say(text: String) {
+                  JarvisScreen.show(text)
+                  tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "r")
+              }
+          
+              private fun clean(t: String) = java.text.Normalizer.normalize(t.lowercase(), java.text.Normalizer.Form.NFD)
+                  .replace(Regex("[^a-z0-9]"), "")
+          
+              private fun respond(text: String) {
+                  val order = Regex("^(abrir|abra|abre)( o| a)? (.+)", RegexOption.IGNORE_CASE).find(text)
+                  if (order != null) {
+                      val wanted = clean(order.groupValues[3])
+                      val apps = packageManager.queryIntentActivities(
+                          Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
+                          .map { it.loadLabel(packageManager).toString() to it.activityInfo.packageName }
+                      val app = apps.firstOrNull { clean(it.first) == wanted }
+                          ?: apps.firstOrNull { wanted.isNotEmpty() && clean(it.first).contains(wanted) }
+                      val launch = app?.let { packageManager.getLaunchIntentForPackage(it.second) }
+                      if (app == null || launch == null) return say("Não encontrei esse aplicativo")
+                      say("Abrindo ${app.first}")
+                      JarvisScreen.current?.finish()
+                      startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                  } else if (text.contains("hora", true)) {
+                      say("Agora são " + java.text.SimpleDateFormat("HH:mm", Locale("pt", "BR")).format(java.util.Date()))
+                  } else say("Ainda não sei responder isso")
+              }
+          
+              override fun onDestroy() {
+                  running = false
+                  worker?.join(1000)
+                  main.removeCallbacksAndMessages(null)
+                  recognizer?.destroy()
+                  if (::tts.isInitialized) tts.shutdown()
+                  super.onDestroy()
+              }
+          }
+          FIM
+          cat > app/src/main/java/com/exemplo/jarvis/WakeWord.kt <<'FIM'
+          package com.exemplo.jarvis
+          
+          import ai.onnxruntime.*
+          import android.content.Context
+          import java.nio.FloatBuffer
+          
+          /** Pipeline do openWakeWord: áudio -> espectrograma -> embedding -> "Hey Jarvis". */
+          class WakeWord(context: Context) {
+              private val env = OrtEnvironment.getEnvironment()
+              private fun load(c: Context, name: String) =
+                  env.createSession(c.assets.open(name).use { it.readBytes() })
+          
+              private val mel = load(context, "melspectrogram.onnx")
+              private val emb = load(context, "embedding_model.onnx")
+              private val model = load(context, "hey_jarvis_v0.1.onnx")
+          
+              private var tail = FloatArray(480)
+              private val mels = ArrayDeque<FloatArray>()
+              private val feats = ArrayDeque<FloatArray>()
+          
+              fun reset() {
+                  tail = FloatArray(480)
+                  mels.clear(); repeat(76) { mels.add(FloatArray(32) { 1f }) }
+                  feats.clear(); repeat(16) { feats.add(FloatArray(96)) }
+              }
+          
+              private fun run(s: OrtSession, data: FloatArray, vararg shape: Long): Any =
+                  OnnxTensor.createTensor(env, FloatBuffer.wrap(data), shape).use { t ->
+                      s.run(mapOf(s.inputNames.first() to t)).use { it[0].value }
+                  }
+          
+              /** Recebe 1280 amostras (80 ms a 16 kHz) e devolve a pontuação de 0 a 1. */
+              @Suppress("UNCHECKED_CAST")
+              fun score(chunk: ShortArray): Float {
+                  val audio = tail + FloatArray(chunk.size) { chunk[it].toFloat() }
+                  tail = audio.copyOfRange(audio.size - 480, audio.size)
+          
+                  val m = run(mel, audio, 1, audio.size.toLong()) as Array<Array<Array<FloatArray>>>
+                  for (row in m[0][0]) {
+                      mels.add(FloatArray(32) { row[it] / 10f + 2f }); mels.removeFirst()
+                  }
+                  val e = run(emb, mels.flatMap { it.asList() }.toFloatArray(), 1, 76, 32, 1)
+                          as Array<Array<Array<FloatArray>>>
+                  feats.add(e[0][0][0]); feats.removeFirst()
+          
+                  val out = run(model, feats.flatMap { it.asList() }.toFloatArray(), 1, 16, 96)
+                          as Array<FloatArray>
+                  return out[0][0]
+              }
+          }
+          FIM
+          cat > app/src/main/java/com/exemplo/jarvis/JarvisScreen.kt <<'FIM'
+          package com.exemplo.jarvis
+          
+          import android.app.Activity
+          import android.content.Context
+          import android.graphics.*
+          import android.os.Bundle
+          import android.view.View
+          
+          class JarvisScreen : Activity() {
+              companion object {
+                  var current: JarvisScreen? = null
+                  private var message = ""
+                  fun show(text: String) { message = text; current?.view?.invalidate() }
+              }
+              private lateinit var view: Hud
+          
+              override fun onCreate(state: Bundle?) {
+                  super.onCreate(state)
+                  setShowWhenLocked(true); setTurnScreenOn(true)
+                  view = Hud(this); setContentView(view); current = this
+              }
+              override fun onDestroy() { if (current == this) current = null; super.onDestroy() }
+          
+              class Hud(context: Context) : View(context) {
+                  private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+                  override fun onDraw(c: Canvas) {
+                      c.drawColor(Color.rgb(2, 10, 20))
+                      val x = width / 2f; val y = height * 0.4f
+                      val turn = (System.currentTimeMillis() % 4000) * 0.09f
+                      p.color = Color.rgb(0, 220, 255); p.style = Paint.Style.STROKE
+                      for (i in 1..4) {
+                          val r = width * 0.09f * i
+                          p.strokeWidth = if (i % 2 == 0) 14f else 4f
+                          val start = turn * (if (i % 2 == 0) 1 else -1) + i * 40
+                          for (k in 0..2) c.drawArc(x - r, y - r, x + r, y + r, start + k * 120, 85f, false, p)
+                      }
+                      p.style = Paint.Style.FILL; p.textAlign = Paint.Align.CENTER
+                      p.textSize = width * 0.07f
+                      c.drawText(message, x, height * 0.75f, p)
+                      postInvalidateOnAnimation()
+                  }
+              }
+          }
+          FIM
+          for f in melspectrogram embedding_model hey_jarvis_v0.1; do
+            curl -fL -o app/src/main/assets/$f.onnx https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/$f.onnx
+          done
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
